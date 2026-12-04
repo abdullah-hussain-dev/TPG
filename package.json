@@ -1,0 +1,38 @@
+{
+  "name": "tpg",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "TPG — Test Paper Generator: AI-powered examination paper creation platform",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:web": "vite",
+    "dev:server": "node --watch server/index.ts",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "start": "node server/index.ts",
+    "backup": "node scripts/backup.mjs"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.1.1",
+    "docx": "^9.16.0",
+    "hono": "^4.13.8",
+    "lucide-react": "^1.47.0",
+    "mammoth": "^1.13.0",
+    "pdfkit": "^0.21.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "zustand": "^5.0.15"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.3",
+    "@types/node": "^26",
+    "@types/pdfkit": "^0.17.7",
+    "@types/react": "^19.1.8",
+    "@types/react-dom": "^19.1.6",
+    "@vitejs/plugin-react": "^6.0.2",
+    "tailwindcss": "^4.3.3",
+    "typescript": "~6.0.3",
+    "vite": "^8.0.16"
+  }
+}

@@ -1,0 +1,220 @@
+@import 'tailwindcss';
+
+/* ============================================================
+   TPG Design System — dark glassmorphism
+   Tokens first; components compose these via Tailwind utilities.
+   ============================================================ */
+
+@theme {
+  --color-bg: #070b14;
+  --color-bg-elevated: #0b1020;
+  --color-surface: #10162a;
+  --color-surface-2: #151d36;
+  --color-border: #232c4a;
+  --color-border-bright: #34406b;
+
+  --color-text: #e8ecf8;
+  --color-text-dim: #9aa5c4;
+  --color-text-faint: #6b7699;
+
+  --color-accent: #6d7cff;
+  --color-accent-2: #a855f7;
+  --color-accent-3: #22d3ee;
+  --color-success: #34d399;
+  --color-warning: #fbbf24;
+  --color-danger: #f87171;
+
+  --font-sans: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --font-display: 'Inter', 'Segoe UI', system-ui, sans-serif;
+
+  --radius-xl2: 1.25rem;
+
+  --animate-fade-up: fade-up 0.45s cubic-bezier(0.22, 1, 0.36, 1) both;
+  --animate-fade-in: fade-in 0.3s ease both;
+  --animate-pulse-glow: pulse-glow 4s ease-in-out infinite;
+}
+
+@keyframes fade-up {
+  from { opacity: 0; transform: translateY(14px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes pulse-glow {
+  0%, 100% { opacity: 0.5; }
+  50% { opacity: 1; }
+}
+
+html {
+  color-scheme: dark;
+}
+
+body {
+  min-height: 100vh;
+  background-color: var(--color-bg);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  /* Ambient scene: layered radial gradients, fixed, subtle */
+  background-image:
+    radial-gradient(60rem 40rem at 85% -10%, rgba(109, 124, 255, 0.14), transparent 60%),
+    radial-gradient(50rem 35rem at -10% 20%, rgba(168, 85, 247, 0.10), transparent 60%),
+    radial-gradient(45rem 30rem at 50% 110%, rgba(34, 211, 238, 0.08), transparent 60%);
+  background-attachment: fixed;
+}
+
+/* ---------- Glass surfaces ---------- */
+.glass {
+  background: linear-gradient(160deg, rgba(255, 255, 255, 0.055), rgba(255, 255, 255, 0.02));
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  border-radius: var(--radius-xl2);
+}
+.glass-strong {
+  background: linear-gradient(160deg, rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.035));
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(24px) saturate(150%);
+  -webkit-backdrop-filter: blur(24px) saturate(150%);
+  border-radius: var(--radius-xl2);
+}
+
+/* ---------- Accents ---------- */
+.text-gradient {
+  background: linear-gradient(100deg, var(--color-accent), var(--color-accent-2) 55%, var(--color-accent-3));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.glow-accent {
+  box-shadow:
+    0 0 0 1px rgba(109, 124, 255, 0.25),
+    0 0 28px rgba(109, 124, 255, 0.22),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+/* Primary button gradient */
+.btn-primary {
+  background: linear-gradient(100deg, #5b6bff, #8b5cf6 60%, #6d5cff);
+  color: white;
+  box-shadow:
+    0 4px 18px rgba(99, 102, 241, 0.35),
+    inset 0 1px 0 rgba(255, 255, 255, 0.25);
+  transition: transform 0.15s ease, box-shadow 0.15s ease, filter 0.15s ease;
+}
+.btn-primary:hover:not(:disabled) {
+  filter: brightness(1.08);
+  transform: translateY(-1px);
+  box-shadow: 0 6px 24px rgba(99, 102, 241, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+}
+.btn-primary:active:not(:disabled) { transform: translateY(0); }
+
+/* ---------- Forms ---------- */
+.input {
+  width: 100%;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--color-border);
+  border-radius: 0.75rem;
+  padding: 0.625rem 0.875rem;
+  color: var(--color-text);
+  font-size: 0.925rem;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  outline: none;
+}
+.input::placeholder { color: var(--color-text-faint); }
+.input:focus {
+  border-color: rgba(109, 124, 255, 0.6);
+  box-shadow: 0 0 0 3px rgba(109, 124, 255, 0.18);
+}
+select.input option { background: var(--color-surface); color: var(--color-text); }
+
+/* ---------- Scrollbar ---------- */
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 8px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover { background-color: rgba(255, 255, 255, 0.2); }
+
+/* Focus visibility for a11y */
+:focus-visible {
+  outline: 2px solid rgba(109, 124, 255, 0.7);
+  outline-offset: 2px;
+}
+
+/* ---------- Print: paper only, light and ink-friendly ---------- */
+@media print {
+  @page {
+    size: A4;
+    margin: 16mm;
+  }
+
+  html {
+    color-scheme: light;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    background-image: none !important;
+    color: #111111 !important;
+  }
+
+  .print-sheet {
+    background: #ffffff !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    padding: 0 !important;
+  }
+
+  .print-sheet * {
+    color: #111111 !important;
+    border-color: #b8b8b8 !important;
+  }
+
+  .print-sheet .print-answer {
+    background: #f6f6f6 !important;
+    border: 1px solid #cccccc !important;
+    padding: 6px 8px !important;
+  }
+
+  .print-sheet .print-qnum {
+    background: transparent !important;
+    border: 1px solid #999999 !important;
+  }
+
+  .print-question {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  /* Flex columns paginate inconsistently in print; use normal block flow for
+     the question list while keeping each question unbreakable. */
+  .print-sheet ol {
+    display: block !important;
+  }
+
+  .print-sheet ol > li {
+    margin-bottom: 14px !important;
+  }
+
+  .print-sheet h2,
+  .print-sheet h3 {
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+
+  .print-sheet .text-gradient {
+    background: none !important;
+    color: #111111 !important;
+    -webkit-text-fill-color: #111111 !important;
+  }
+}
