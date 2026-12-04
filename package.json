@@ -11,7 +11,9 @@
     "build": "vite build",
     "typecheck": "tsc --noEmit",
     "start": "node server/index.ts",
-    "backup": "node scripts/backup.mjs"
+    "backup": "node scripts/backup.mjs",
+    "ocr:install": "bash scripts/install-tesseract.sh",
+    "import:syllabus": "node scripts/import-syllabus.mjs"
   },
   "dependencies": {
     "@hono/node-server": "^2.1.1",

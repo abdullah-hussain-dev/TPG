@@ -264,4 +264,18 @@ CREATE INDEX idx_questions_owner ON questions(owner_id, subject);
 CREATE INDEX idx_questions_chapter ON questions(chapter_id);
 `,
   },
+  {
+    version: 3,
+    name: 'book-provenance-and-extraction',
+    // Records where a book came from and how its text was obtained. OCR pages
+    // are tracked separately so the UI can warn that recognition can be wrong.
+    sql: `
+ALTER TABLE books ADD COLUMN source_url TEXT;
+ALTER TABLE books ADD COLUMN extraction_method TEXT;
+ALTER TABLE books ADD COLUMN page_count INTEGER;
+ALTER TABLE books ADD COLUMN text_page_count INTEGER;
+ALTER TABLE books ADD COLUMN ocr_page_count INTEGER;
+ALTER TABLE books ADD COLUMN ocr_failed_pages INTEGER;
+`,
+  },
 ]
