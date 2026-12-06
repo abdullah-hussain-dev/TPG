@@ -13,7 +13,10 @@
     "start": "node server/index.ts",
     "backup": "node scripts/backup.mjs",
     "ocr:install": "bash scripts/install-tesseract.sh",
-    "import:syllabus": "node scripts/import-syllabus.mjs"
+    "import:syllabus": "node scripts/import-syllabus.mjs",
+    "syllabus:check": "node scripts/import-syllabus.mjs --check",
+    "syllabus:list": "node scripts/import-syllabus.mjs --list",
+    "syllabus:import": "node scripts/import-syllabus.mjs"
   },
   "dependencies": {
     "@hono/node-server": "^2.1.1",

@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url'
 import { existsSync } from 'node:fs'
 import { logger } from './lib/logger.ts'
 import { migrate } from './db/migrate.ts'
+import { db } from './db/index.ts'
 import { authRoutes } from './routes/auth.ts'
 import { aiRoutes } from './routes/ai.ts'
 import { booksRoutes } from './routes/books.ts'
@@ -26,6 +27,14 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
 const app = new Hono()
 
 migrate()
+
+// A background import cannot survive a process restart. Mark those rows
+// honestly instead of leaving them stuck on "processing" forever.
+db.prepare(
+  `UPDATE books SET status = 'error',
+     status_detail = 'Processing was interrupted by a server restart. Re-import this book.'
+   WHERE status = 'processing'`,
+).run()
 
 app.use('*', async (c, next) => {
   const start = performance.now()

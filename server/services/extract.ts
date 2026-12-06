@@ -69,9 +69,10 @@ const WM_STRONG = new Set([
 /**
  * Remove the "Not for Sale — PCTB" / "Web version of PCTB textbook"
  * watermarks without touching normal prose. Fragments are only removed when a
- * cluster of them appears together with a strong watermark token.
+ * cluster of them appears together with a strong watermark token, or when the
+ * PDF's own font metadata identifies them as watermark text.
  */
-export function cleanPageText(raw: string): string {
+export function cleanPageText(raw: string, watermarkFragments?: Set<string>): string {
   const lines = raw.replace(/\u00a0/g, ' ').split('\n')
   const tokenIndices: number[] = []
   for (let i = 0; i < lines.length; i++) {
@@ -91,8 +92,18 @@ export function cleanPageText(raw: string): string {
     const t = line.trim()
     if (/^not\s+for\s+sale\b/i.test(t)) return false
     if (/^web\s+version\s+of\s+pctb\s+textbook$/i.test(t)) return false
+    if (watermarkFragments && t.length > 0 && t.length <= 12 && watermarkFragments.has(t)) return false
     return true
   })
+
+  // PDFs that put every list bullet on its own line create pages of "•"
+  // noise. If there are several, drop the standalone markers; the list text
+  // itself is kept.
+  if (kept.filter((line) => /^[•·‣▪◦]$/.test(line.trim())).length >= 3) {
+    for (let i = 0; i < kept.length; i++) {
+      if (/^[•·‣▪◦]$/.test(kept[i].trim())) kept[i] = ''
+    }
+  }
 
   // A lone number at the top or bottom is the printed page number, not content.
   const nonEmpty = kept
@@ -118,16 +129,147 @@ export function isUsableText(text: string): boolean {
   return letters >= 10
 }
 
+async function pdfPageCount(filePath: string): Promise<number | null> {
+  try {
+    const { stdout } = await execFileAsync('pdfinfo', [filePath], {
+      maxBuffer: 4 * 1024 * 1024,
+      timeout: 60_000,
+    })
+    const match = /^Pages:\s+(\d+)/m.exec(stdout)
+    return match ? parseInt(match[1], 10) : null
+  } catch {
+    return null
+  }
+}
+
+function getXmlAttr(attrs: string, name: string): string | null {
+  const match = new RegExp(`\\b${name}="([^"]*)"`).exec(attrs)
+  return match ? match[1] : null
+}
+
+function decodeXml(value: string): string {
+  return value
+    .replace(/<[^>]+>/g, '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec: string) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/**
+ * Add the watermark text and its likely pdftotext fragments. Rotated
+ * watermarks are split at arbitrary points ("version" → "ve"/"rs"/"io"/"n"),
+ * so short substrings and adjacent token pairs are included.
+ */
+function addWatermarkFragments(target: Set<string>, text: string): void {
+  const clean = decodeXml(text)
+  if (!clean) return
+  target.add(clean)
+  const tokens = clean.split(' ').filter(Boolean)
+  for (const token of tokens) {
+    target.add(token)
+    const max = Math.min(3, token.length)
+    for (let len = 1; len <= max; len++) {
+      for (let start = 0; start + len <= token.length; start++) {
+        target.add(token.slice(start, start + len))
+      }
+    }
+  }
+  for (let i = 0; i < tokens.length; i++) {
+    for (let n = 1; n <= 3 && i + n <= tokens.length; n++) {
+      target.add(tokens.slice(i, i + n).join(' '))
+    }
+  }
+}
+
+/**
+ * Read watermark text from the PDF's own font metadata. The official PCTB
+ * files use a large, low-opacity font for the watermark, so this is more
+ * precise than guessing from line fragments alone.
+ */
+export async function collectWatermarkFragments(filePath: string): Promise<Map<number, Set<string>>> {
+  const byPage = new Map<number, Set<string>>()
+  let xml: string
+  try {
+    const { stdout } = await execFileAsync(
+      'pdftohtml',
+      ['-xml', '-hidden', '-i', '-stdout', filePath],
+      { maxBuffer: 256 * 1024 * 1024, timeout: 300_000 },
+    )
+    xml = stdout
+  } catch {
+    return byPage
+  }
+
+  const pageRe = /<page\b([^>]*)>([\s\S]*?)<\/page>/g
+  let pageMatch: RegExpExecArray | null
+  let fallbackPage = 0
+
+  // pdftohtml declares each font once for the whole document, then reuses the
+  // id on later pages. Parse the font table globally, not per page.
+  const fonts = new Map<string, { opacity: number }>()
+  const fontRe = /<fontspec\b([^>]*)\/>/g
+  let fontMatch: RegExpExecArray | null
+  while ((fontMatch = fontRe.exec(xml)) !== null) {
+    const id = getXmlAttr(fontMatch[1], 'id')
+    if (!id) continue
+    const opacity = Number(getXmlAttr(fontMatch[1], 'opacity') ?? 1)
+    fonts.set(id, { opacity: Number.isFinite(opacity) ? opacity : 1 })
+  }
+
+  while ((pageMatch = pageRe.exec(xml)) !== null) {
+    fallbackPage++
+    const pageNumber = Number(getXmlAttr(pageMatch[1], 'number') ?? fallbackPage)
+    const body = pageMatch[2]
+
+    const fragments = new Set<string>()
+    const textRe = /<text\b([^>]*)>([\s\S]*?)<\/text>/g
+    let textMatch: RegExpExecArray | null
+    while ((textMatch = textRe.exec(body)) !== null) {
+      const fontId = getXmlAttr(textMatch[1], 'font')
+      const content = decodeXml(textMatch[2])
+      if (!content) continue
+      const font = fontId ? fonts.get(fontId) : undefined
+      const looksLikeWatermark = /not\s+for\s+sale|pctb|web\s+version/i.test(content)
+      if ((font && font.opacity <= 0.5) || looksLikeWatermark) {
+        addWatermarkFragments(fragments, content)
+      }
+    }
+    if (fragments.size > 0) byPage.set(pageNumber, fragments)
+  }
+  return byPage
+}
+
 async function extractPdfText(filePath: string): Promise<string[]> {
-  // -enc UTF-8 keeps Unicode; output goes to stdout, pages split on \f.
-  const { stdout } = await execFileAsync(
-    'pdftotext',
-    ['-enc', 'UTF-8', filePath, '-'],
-    { maxBuffer: 128 * 1024 * 1024, timeout: 300_000 },
-  )
-  const rawPages = stdout.split('\f')
-  // pdftotext usually emits a trailing empty page after the last \f.
-  while (rawPages.length > 0 && rawPages[rawPages.length - 1].trim() === '') rawPages.pop()
+  const pageCount = await pdfPageCount(filePath)
+  let rawPages: string[] = []
+  try {
+    // -enc UTF-8 keeps Unicode; output goes to stdout, pages split on \f.
+    const { stdout } = await execFileAsync(
+      'pdftotext',
+      ['-enc', 'UTF-8', filePath, '-'],
+      { maxBuffer: 128 * 1024 * 1024, timeout: 300_000 },
+    )
+    rawPages = stdout.split('\f')
+    if (rawPages.length > 0 && rawPages[rawPages.length - 1].trim() === '') rawPages.pop()
+  } catch {
+    rawPages = []
+  }
+
+  // A scanned PDF can yield no text at all; pdfinfo still tells us how many
+  // pages need OCR, so never collapse it to an empty book.
+  if (pageCount !== null) {
+    if (rawPages.length < pageCount) {
+      rawPages = rawPages.concat(Array(pageCount - rawPages.length).fill(''))
+    } else if (rawPages.length > pageCount) {
+      rawPages = rawPages.slice(0, pageCount)
+    }
+  }
   return rawPages
 }
 
@@ -165,9 +307,12 @@ export async function extractPages(
     }
   }
 
-  const rawPages = await extractPdfText(filePath)
+  const [rawPages, watermarks] = await Promise.all([
+    extractPdfText(filePath),
+    collectWatermarkFragments(filePath),
+  ])
   const pages: ExtractedPage[] = rawPages.map((text, i) => {
-    const cleaned = cleanPageText(text)
+    const cleaned = cleanPageText(text, watermarks.get(i + 1))
     return {
       page: i + 1,
       text: cleaned,
@@ -197,7 +342,7 @@ export async function extractPages(
       for (const result of results) {
         const page = pages[result.page - 1]
         if (!page) continue
-        const cleaned = cleanPageText(result.text)
+        const cleaned = cleanPageText(result.text, watermarks.get(result.page))
         if (cleaned.length > 0) {
           page.text = cleaned
           page.source = 'ocr'

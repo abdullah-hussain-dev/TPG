@@ -46,6 +46,12 @@ const SPLIT_HEADING_RE = /^\s*(chapter|unit|lesson|part|section)\s*[:.\-–—]?
 const STOP_RE =
   /^(student\s+learning\s+outcomes?|learning\s+outcomes?|by\s+the\s+end\s+of\s+this\s+(chapter|unit)|contents?|table\s+of\s+contents|after\s+studying\s+this\s+(chapter|unit))\b/i
 
+const OUTCOME_VERB_RE =
+  /^(define|explain|describe|understand|identify|compare|discuss|apply|analy[sz]e|demonstrate|recognize|list|state|calculate|solve|use|construct|illustrate|differentiate|distinguish|classify|summari[sz]e|outline|interpret|predict|evaluate)\b/i
+
+const FRONT_MATTER_RE =
+  /^(authors?|preface|acknowledg(e)?ments?|foreword|dedication|title|copyright|table of contents|contents|about the authors?)\b/i
+
 function parseNumberToken(token: string): number | null {
   const clean = token.trim().toLowerCase().replace(/[.:)\-–—]+$/, '')
   if (/^\d{1,3}$/.test(clean)) {
@@ -133,6 +139,57 @@ function splitHeading(
   return { number, title, end }
 }
 
+/**
+ * If OCR missed a "UNIT 1" heading, recover the first chapter from a textbook
+ * opener: a short title followed by a learning-outcomes list. This only runs
+ * when chapter 1 is missing and only before the first numbered chapter.
+ */
+function fallbackFirstChapter(pages: ExtractedPage[], found: DetectedChapter[]): DetectedChapter | null {
+  if (found.some((chapter) => chapter.number === 1)) return null
+  const firstNumbered = found.find((chapter) => chapter.number !== null)
+  const cutoff = firstNumbered ? (firstNumbered.page ?? pages.length) : pages.length + 1
+
+  for (const page of pages) {
+    if (page.page === null || page.page >= cutoff) continue
+    const text = page.text.trim()
+    if (text.length < 300) continue
+    const lines = text.split('\n').map((line) => line.trim()).filter(Boolean)
+    if (lines.length === 0) continue
+
+    const title = lines
+      .slice(0, 4)
+      .find(
+        (line) =>
+          line.length >= 3 &&
+          line.length <= 90 &&
+          /^[A-Z]/.test(line) &&
+          !/^[•\-–—*0-9]/.test(line) &&
+          !FRONT_MATTER_RE.test(line) &&
+          !STOP_RE.test(line) &&
+          !/[.;:]$/.test(line),
+      )
+    if (!title) continue
+
+    const outcomeScore = lines
+      .slice(0, 80)
+      .filter((line) => OUTCOME_VERB_RE.test(line.replace(/^[•\-–—*\s]+/, '')))
+      .length
+    const hasOutcomeMarker = /student\s+learning\s+outcomes?|learning\s+outcomes?|by\s+the\s+end\s+of\s+this\s+(chapter|unit)/i.test(
+      text,
+    )
+    if (!hasOutcomeMarker && outcomeScore < 4) continue
+
+    return {
+      number: 1,
+      title,
+      page: page.page,
+      rawLine: title,
+      headingLines: [title],
+    }
+  }
+  return null
+}
+
 export function detectChapters(pages: ExtractedPage[]): DetectedChapter[] {
   const found: DetectedChapter[] = []
 
@@ -188,5 +245,12 @@ export function detectChapters(pages: ExtractedPage[]): DetectedChapter[] {
     }
   }
 
+  const fallback = fallbackFirstChapter(pages, found)
+  if (fallback) found.push(fallback)
+  found.sort((a, b) => {
+    const pa = a.page ?? Number.MAX_SAFE_INTEGER
+    const pb = b.page ?? Number.MAX_SAFE_INTEGER
+    return pa - pb
+  })
   return found
 }

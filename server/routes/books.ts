@@ -1,21 +1,19 @@
 /**
- * Book management: upload → extract → organize. All endpoints are
- * owner-scoped and validate everything before touching the database.
+ * Book management: upload or URL import → extract/OCR → organize. All
+ * endpoints are owner-scoped and validate everything before touching the DB.
  */
 import { Hono } from 'hono'
 import { db } from '../db/index.ts'
 import { getSessionUser } from '../lib/session.ts'
 import { HttpError, assertOptionalString, assertString, asObject, assertOneOf } from '../lib/validate.ts'
-import { extractPages, hasNoTextLayer, kindFromFilename } from '../services/extract.ts'
-import { detectChapters } from '../services/chapters.ts'
-import { mkdirSync, writeFileSync, unlinkSync, existsSync } from 'node:fs'
-import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { extractPages, kindFromFilename } from '../services/extract.ts'
+import { ingestBook, organizeExtraction } from '../services/ingest.ts'
+import { downloadBook, validateImportUrl } from '../services/fetchUrl.ts'
+import { ocrInfo } from '../services/ocr.ts'
+import { UPLOAD_DIR } from '../lib/storage.ts'
+import { existsSync, writeFileSync, unlinkSync, renameSync } from 'node:fs'
+import { join } from 'node:path'
 import { logger } from '../lib/logger.ts'
-
-const __dirname = dirname(fileURLToPath(import.meta.url))
-export const UPLOAD_DIR = join(__dirname, '..', '..', 'data', 'uploads')
-mkdirSync(UPLOAD_DIR, { recursive: true })
 
 const MAX_FILE_BYTES = 150 * 1024 * 1024
 const SOURCE_TYPES = ['upload', 'public', 'oer', 'question_bank'] as const
@@ -39,9 +37,15 @@ interface BookRow {
   subject: string | null
   source_type: string
   source_attribution: string | null
+  source_url: string | null
   file_path: string | null
   status: string
   status_detail: string | null
+  extraction_method: string | null
+  page_count: number | null
+  text_page_count: number | null
+  ocr_page_count: number | null
+  ocr_failed_pages: number | null
   created_at: string
 }
 
@@ -61,8 +65,14 @@ function serializeBook(b: BookRow, extra?: { chapter_count: number; chunk_count:
     subject: b.subject,
     sourceType: b.source_type,
     sourceAttribution: b.source_attribution,
+    sourceUrl: b.source_url,
     status: b.status,
     statusDetail: b.status_detail,
+    extractionMethod: b.extraction_method,
+    pageCount: b.page_count,
+    textPageCount: b.text_page_count,
+    ocrPageCount: b.ocr_page_count,
+    ocrFailedPages: b.ocr_failed_pages,
     createdAt: b.created_at,
     ...(extra ? { chapterCount: extra.chapter_count, chunkCount: extra.chunk_count } : {}),
   }
@@ -74,115 +84,35 @@ function sanitizeFilename(name: string): string {
   return cleaned.length > 0 ? cleaned : 'upload'
 }
 
-function chunkInsert(): ReturnType<typeof db.prepare> {
-  return db.prepare(
-    'INSERT INTO chunks (book_id, chapter_id, topic_id, page_start, page_end, text) VALUES (?, ?, ?, ?, ?, ?)',
-  )
+function setBookStatus(bookId: number, status: string, detail: string | null): void {
+  db.prepare('UPDATE books SET status = ?, status_detail = ? WHERE id = ?').run(status, detail, bookId)
 }
 
-/** Insert one chunk per PDF page; for page-less docs, split on detected headings. */
-function insertChunks(
-  bookId: number,
-  pages: { page: number | null; text: string }[],
-  detected: DetectedChapter[],
-  chapterIds: Map<number | string, number>,
-  kind: string,
-): number {
-  const insert = chunkInsert()
-  let count = 0
-
-  if (kind === 'pdf') {
-    let currentChapter: number | null = null
-    let detIdx = 0
-    for (const p of pages) {
-      // Consume headings from earlier pages (running-header dedupe keeps this small).
-      while (
-        detIdx < detected.length &&
-        detected[detIdx].page !== null &&
-        (detected[detIdx].page as number) < (p.page as number)
-      ) {
-        currentChapter = chapterIds.get(detected[detIdx].number ?? detected[detIdx].title) ?? currentChapter
-        detIdx++
-      }
-      // Headings starting on this very page.
-      const onThisPage: DetectedChapter[] = []
-      while (detIdx < detected.length && detected[detIdx].page === p.page) {
-        onThisPage.push(detected[detIdx])
-        detIdx++
-      }
-
-      if (onThisPage.length === 0) {
-        const text = p.text.trim()
-        if (text.length > 0) {
-          insert.run(bookId, currentChapter, null, p.page, p.page, text)
-          count++
-        }
-        continue
-      }
-
-      // One or more chapters start on this page: split the page text at the
-      // heading lines so each segment is attributed to the right chapter.
-      const segments: { chapterId: number | null; text: string }[] = []
-      let buffer: string[] = []
-      let bufferChapter = currentChapter
-      for (const line of p.text.split('\n')) {
-        const hit = onThisPage.find((h) => h.rawLine === line.trim())
-        if (hit) {
-          if (buffer.some((l) => l.trim().length > 0)) {
-            segments.push({ chapterId: bufferChapter, text: buffer.join('\n') })
-          }
-          buffer = [line]
-          bufferChapter = chapterIds.get(hit.number ?? hit.title) ?? null
-        } else {
-          buffer.push(line)
-        }
-      }
-      if (buffer.some((l) => l.trim().length > 0)) {
-        segments.push({ chapterId: bufferChapter, text: buffer.join('\n') })
-      }
-      for (const seg of segments) {
-        const text = seg.text.trim()
-        if (text.length > 0) {
-          insert.run(bookId, seg.chapterId, null, p.page, p.page, text)
-          count++
-        }
-      }
-      currentChapter = bufferChapter
+/** Extract with OCR (if needed) in the background so the HTTP request returns. */
+function startBackgroundIngest(bookId: number, filePath: string, kind: 'pdf' | 'docx' | 'txt'): void {
+  void (async () => {
+    let lastProgress = 0
+    try {
+      setBookStatus(bookId, 'processing', 'Extracting text and preparing OCR…')
+      const stats = await ingestBook(bookId, filePath, kind, {
+        ocr: true,
+        onOcrProgress: (done, total) => {
+          const now = Date.now()
+          if (now - lastProgress < 1500 && done < total) return
+          lastProgress = now
+          setBookStatus(bookId, 'processing', `OCR ${done}/${total} pages…`)
+        },
+      })
+      logger.info(
+        `Book ${bookId} ready: ${stats.chapterCount} chapters, ${stats.chunkCount} chunks, ` +
+          `${stats.extraction.ocrPages} OCR pages`,
+      )
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err)
+      setBookStatus(bookId, 'error', detail)
+      logger.error(`Book ${bookId} ingestion failed:`, err)
     }
-  } else {
-    // DOCX/TXT: single text blob — split into sections at heading positions.
-    const full = pages.map((p) => p.text).join('\n')
-    if (full.trim().length === 0) return 0
-    // Re-run detection over the blob using pseudo-pages for section boundaries.
-    const sections: { title: string | null; number: number | null; text: string }[] = []
-    let current = { title: null as string | null, number: null as number | null, text: '' }
-    for (const line of full.split('\n')) {
-      const trimmed = line.trim()
-      const heading = detectHeadingInLine(trimmed)
-      if (heading) {
-        if (current.text.trim().length > 0) sections.push(current)
-        current = { title: heading.title, number: heading.number, text: '' }
-      } else {
-        current.text += line + '\n'
-      }
-    }
-    if (current.text.trim().length > 0) sections.push(current)
-    for (const s of sections) {
-      const key = s.number ?? s.title ?? '__intro__'
-      const chapterId = s.title ? chapterIds.get(key) ?? null : null
-      insert.run(bookId, chapterId, null, null, null, s.text.trim())
-      count++
-    }
-  }
-  return count
-}
-
-// Local single-line heading detector (shared logic with detectChapters).
-import { detectChapters as _detect } from '../services/chapters.ts'
-import type { DetectedChapter } from '../services/chapters.ts'
-function detectHeadingInLine(line: string): DetectedChapter | null {
-  const fake = _detect([{ page: 1, text: line }])
-  return fake.length > 0 ? fake[0] : null
+  })()
 }
 
 /** POST /api/books/upload — multipart: file + metadata. */
@@ -204,7 +134,7 @@ booksRoutes.post('/upload', async (c) => {
   const classLevel = assertOptionalString(form.class_level, 'class_level', 50)
   const board = assertOptionalString(form.board, 'board', 100)
   const sourceType = form.source_type ? assertOneOf(form.source_type, 'source_type', SOURCE_TYPES) : 'upload'
-  const attribution = assertOptionalString(form.source_attribution, 'source_attribution', 300)
+  const attribution = assertOptionalString(form.source_attribution, 'source_attribution', 500)
 
   const result = db
     .prepare(
@@ -219,45 +149,130 @@ booksRoutes.post('/upload', async (c) => {
   try {
     writeFileSync(dest, Buffer.from(await file.arrayBuffer()))
   } catch (err) {
-    db.prepare("UPDATE books SET status='error', status_detail=? WHERE id=?").run(
-      `Could not store uploaded file: ${String(err)}`, bookId,
-    )
+    setBookStatus(bookId, 'error', `Could not store uploaded file: ${String(err)}`)
     throw new HttpError(500, 'Could not store the uploaded file')
   }
   db.prepare('UPDATE books SET file_path = ? WHERE id = ?').run(dest, bookId)
 
-  // Extract + organize. Failures are recorded on the book, not hidden.
   try {
-    const pages = await extractPages(dest, kind)
-    const detected = detectChapters(pages)
-    const insertChapter = db.prepare(
-      'INSERT INTO chapters (book_id, number, title) VALUES (?, ?, ?)',
-    )
-    const chapterIds = new Map<number | string, number>()
-    for (const d of detected) {
-      const key = d.number ?? d.title
-      const r = insertChapter.run(bookId, d.number, d.title)
-      chapterIds.set(key, Number(r.lastInsertRowid))
-    }
-    const chunkCount = insertChunks(bookId, pages, detected, chapterIds, kind)
-
-    if (chunkCount === 0) {
-      const detail = hasNoTextLayer(pages) && kind === 'pdf'
-        ? 'No text layer found — this PDF is likely scanned. OCR is not configured yet, so nothing was extracted.'
-        : 'No extractable text found in this file.'
-      db.prepare("UPDATE books SET status='error', status_detail=? WHERE id=?").run(detail, bookId)
-      logger.warn(`Book ${bookId} (${title}) extracted 0 chunks: ${detail}`)
+    // Probe the text layer without OCR. Text books finish synchronously (as
+    // before); scanned pages are handed to the background OCR job.
+    const probe = await extractPages(dest, kind, { ocr: false })
+    if (probe.needsOcr) {
+      const info = ocrInfo()
+      if (!info.available) {
+        setBookStatus(
+          bookId,
+          'error',
+          `${probe.totalPages - probe.textPages} page(s) have no text layer and OCR is not installed. ` +
+            'Run `pnpm ocr:install`, then re-import this book.',
+        )
+      } else {
+        setBookStatus(bookId, 'processing', 'Queued for OCR…')
+        startBackgroundIngest(bookId, dest, kind)
+      }
     } else {
-      db.prepare("UPDATE books SET status='ready', status_detail=NULL WHERE id=?").run(bookId)
-      logger.info(`Book ${bookId} (${title}): ${detected.length} chapters, ${chunkCount} chunks`)
+      organizeExtraction(bookId, probe, kind)
     }
   } catch (err) {
     const detail = `Extraction failed: ${err instanceof Error ? err.message : String(err)}`
-    db.prepare("UPDATE books SET status='error', status_detail=? WHERE id=?").run(detail, bookId)
+    setBookStatus(bookId, 'error', detail)
     logger.error(`Book ${bookId} extraction failed:`, err)
   }
 
   return c.json({ book: serializeBook(getOwnedBook(bookId, userId)) }, 201)
+})
+
+/** POST /api/books/import-url — download a public book and process it in the background. */
+booksRoutes.post('/import-url', async (c) => {
+  const userId = c.get('userId')
+  const body = asObject(await c.req.json().catch(() => null))
+  const rawUrl = assertString(body.url, 'url', { max: 2000 })
+  const info = await validateImportUrl(rawUrl)
+
+  const providedTitle = assertOptionalString(body.title, 'title', 200)
+  const subject = assertOptionalString(body.subject, 'subject', 100)
+  const classLevel = assertOptionalString(body.class_level, 'class_level', 50)
+  const board = assertOptionalString(body.board, 'board', 100)
+  const sourceType = body.source_type
+    ? assertOneOf(body.source_type, 'source_type', SOURCE_TYPES)
+    : 'public'
+  const attribution = assertOptionalString(body.source_attribution, 'source_attribution', 500)
+
+  const result = db
+    .prepare(
+      `INSERT INTO books
+         (owner_id, title, board, class_level, subject, source_type, source_attribution, source_url, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'processing')`,
+    )
+    .run(
+      userId,
+      providedTitle ?? 'Imported book',
+      board,
+      classLevel,
+      subject,
+      sourceType,
+      attribution,
+      info.normalized,
+    )
+  const bookId = Number(result.lastInsertRowid)
+
+  void (async () => {
+    let tempPath: string | null = null
+    try {
+      setBookStatus(bookId, 'processing', 'Downloading…')
+      const downloaded = await downloadBook(info.normalized, UPLOAD_DIR, bookId)
+      tempPath = downloaded.tempPath
+
+      if (!db.prepare('SELECT id FROM books WHERE id = ?').get(bookId)) {
+        if (existsSync(tempPath)) unlinkSync(tempPath)
+        return
+      }
+
+      const dest = join(UPLOAD_DIR, `${bookId}-${sanitizeFilename(downloaded.filename)}`)
+      renameSync(tempPath, dest)
+      tempPath = null
+      db.prepare('UPDATE books SET file_path = ?, source_url = ? WHERE id = ?').run(
+        dest,
+        downloaded.finalUrl,
+        bookId,
+      )
+
+      if (!providedTitle) {
+        const title = downloaded.filename
+          .replace(/\.[^.]+$/, '')
+          .replace(/[_-]+/g, ' ')
+          .trim()
+        if (title) db.prepare('UPDATE books SET title = ? WHERE id = ?').run(title.slice(0, 200), bookId)
+      }
+
+      startBackgroundIngest(bookId, dest, downloaded.kind)
+    } catch (err) {
+      if (tempPath && existsSync(tempPath)) {
+        try {
+          unlinkSync(tempPath)
+        } catch {
+          /* best effort */
+        }
+      }
+      const detail = err instanceof Error ? err.message : String(err)
+      setBookStatus(bookId, 'error', detail)
+      logger.error(`URL import for book ${bookId} failed:`, err)
+    }
+  })()
+
+  return c.json({ book: serializeBook(getOwnedBook(bookId, userId)), job: 'queued' }, 202)
+})
+
+/** GET /api/books/ocr-status — is local Tesseract ready? */
+booksRoutes.get('/ocr-status', (c) => {
+  const info = ocrInfo(true)
+  return c.json({
+    available: info.available,
+    source: info.source,
+    version: info.version,
+    installCommand: 'pnpm ocr:install',
+  })
 })
 
 /** GET /api/books — list with chapter/chunk counts. */
@@ -416,5 +431,3 @@ booksRoutes.delete('/:id/chapters/:cid/topics/:tid', (c) => {
   db.prepare('DELETE FROM topics WHERE id = ?').run(tid)
   return c.json({ ok: true })
 })
-
-export { dirname }

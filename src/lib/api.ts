@@ -122,8 +122,14 @@ export interface Book {
   subject: string | null
   sourceType: string
   sourceAttribution: string | null
+  sourceUrl: string | null
   status: 'processing' | 'ready' | 'error'
   statusDetail: string | null
+  extractionMethod: 'text' | 'ocr' | 'mixed' | 'docx' | 'txt' | null
+  pageCount: number | null
+  textPageCount: number | null
+  ocrPageCount: number | null
+  ocrFailedPages: number | null
   createdAt: string
   chapterCount?: number
   chunkCount?: number

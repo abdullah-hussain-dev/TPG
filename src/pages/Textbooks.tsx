@@ -11,6 +11,9 @@ import {
   Check,
   X,
   BookOpen,
+  Link2,
+  ExternalLink,
+  Loader2,
 } from 'lucide-react'
 import { api, type Book, type Chapter, type Topic } from '../lib/api.ts'
 import { PageHeader } from '../components/layout/AppShell.tsx'
@@ -28,44 +31,121 @@ const BOARDS = [
 
 function StatusBadge({ book }: { book: Book }) {
   if (book.status === 'ready') return <Badge tone="success">ready</Badge>
-  if (book.status === 'processing') return <Badge tone="accent">processing</Badge>
+  if (book.status === 'processing') {
+    return (
+      <Badge tone="accent">
+        <Loader2 size={11} className="animate-spin" /> processing
+      </Badge>
+    )
+  }
   return <Badge tone="danger"><AlertTriangle size={11} /> error</Badge>
 }
 
-// ---------------- Upload panel ----------------
+const METHOD_LABEL: Record<NonNullable<Book['extractionMethod']>, string> = {
+  text: 'text layer',
+  ocr: 'OCR',
+  mixed: 'text + OCR',
+  docx: 'DOCX',
+  txt: 'TXT',
+}
+
+function ExtractionBadges({ book }: { book: Book }) {
+  if (!book.extractionMethod) return null
+  const tone = book.extractionMethod === 'ocr' ? 'warning' : book.extractionMethod === 'mixed' ? 'accent' : 'neutral'
+  return (
+    <>
+      <Badge tone={tone}>{METHOD_LABEL[book.extractionMethod]}</Badge>
+      {book.pageCount !== null && <Badge>{book.pageCount} pages</Badge>}
+      {book.ocrPageCount ? <Badge tone="warning">{book.ocrPageCount} OCR pages</Badge> : null}
+    </>
+  )
+}
+
+// ---------------- Upload / URL import panel ----------------
+
+interface OcrStatus {
+  available: boolean
+  source: 'local' | 'system' | null
+  version: string | null
+  installCommand: string
+}
 
 function UploadPanel({ onDone, onCancel }: { onDone: (book: Book) => void; onCancel: () => void }) {
+  const [mode, setMode] = useState<'file' | 'url'>('file')
   const [file, setFile] = useState<File | null>(null)
+  const [url, setUrl] = useState('')
   const [title, setTitle] = useState('')
   const [subject, setSubject] = useState('')
   const [classLevel, setClassLevel] = useState('')
   const [board, setBoard] = useState('')
   const [sourceType, setSourceType] = useState('upload')
   const [attribution, setAttribution] = useState('')
+  const [ocr, setOcr] = useState<OcrStatus | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
+  useEffect(() => {
+    let cancelled = false
+    api
+      .get<OcrStatus>('/books/ocr-status')
+      .then((status) => {
+        if (!cancelled) setOcr(status)
+      })
+      .catch(() => {
+        /* the importer still works for text PDFs */
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  function switchMode(next: 'file' | 'url') {
+    setMode(next)
+    setError(null)
+    if (next === 'url' && sourceType === 'upload') setSourceType('public')
+    if (next === 'file' && sourceType === 'public') setSourceType('upload')
+  }
+
   async function submit(e: FormEvent) {
     e.preventDefault()
-    if (!file) {
+    setError(null)
+
+    if (mode === 'file' && !file) {
       setError('Choose a PDF, DOCX or TXT file first.')
       return
     }
-    setError(null)
+    if (mode === 'url' && !url.trim()) {
+      setError('Paste a public PDF, DOCX or TXT link first.')
+      return
+    }
+
     setBusy(true)
     try {
-      const form = new FormData()
-      form.append('file', file)
-      if (title.trim()) form.append('title', title.trim())
-      if (subject.trim()) form.append('subject', subject.trim())
-      if (classLevel.trim()) form.append('class_level', classLevel.trim())
-      if (board) form.append('board', board)
-      form.append('source_type', sourceType)
-      if (attribution.trim()) form.append('source_attribution', attribution.trim())
-      const res = await api.upload<{ book: Book }>('/books/upload', form)
-      onDone(res.book)
+      if (mode === 'file') {
+        const form = new FormData()
+        form.append('file', file as File)
+        if (title.trim()) form.append('title', title.trim())
+        if (subject.trim()) form.append('subject', subject.trim())
+        if (classLevel.trim()) form.append('class_level', classLevel.trim())
+        if (board) form.append('board', board)
+        form.append('source_type', sourceType)
+        if (attribution.trim()) form.append('source_attribution', attribution.trim())
+        const res = await api.upload<{ book: Book }>('/books/upload', form)
+        onDone(res.book)
+      } else {
+        const res = await api.post<{ book: Book }>('/books/import-url', {
+          url: url.trim(),
+          title: title.trim() || undefined,
+          subject: subject.trim() || undefined,
+          class_level: classLevel.trim() || undefined,
+          board: board || undefined,
+          source_type: sourceType,
+          source_attribution: attribution.trim() || undefined,
+        })
+        onDone(res.book)
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Upload failed')
+      setError(err instanceof Error ? err.message : 'Import failed')
     } finally {
       setBusy(false)
     }
@@ -74,24 +154,71 @@ function UploadPanel({ onDone, onCancel }: { onDone: (book: Book) => void; onCan
   return (
     <GlassPanel strong className="p-6">
       <h2 className="mb-4 flex items-center gap-2 font-display text-lg font-semibold">
-        <Upload size={18} className="text-[--color-accent]" /> Import textbook
+        {mode === 'file' ? (
+          <Upload size={18} className="text-[--color-accent]" />
+        ) : (
+          <Link2 size={18} className="text-[--color-accent]" />
+        )}
+        Import textbook
       </h2>
+
+      <div className="mb-5 inline-flex rounded-xl border border-[--color-border] bg-black/20 p-1">
+        <button
+          type="button"
+          className={`rounded-lg px-3 py-1.5 text-sm font-medium transition ${
+            mode === 'file' ? 'bg-[--color-accent]/15 text-[--color-accent]' : 'text-[--color-text-dim] hover:text-[--color-text]'
+          }`}
+          onClick={() => switchMode('file')}
+        >
+          <Upload size={14} className="mr-1.5 inline" /> Upload file
+        </button>
+        <button
+          type="button"
+          className={`rounded-lg px-3 py-1.5 text-sm font-medium transition ${
+            mode === 'url' ? 'bg-[--color-accent]/15 text-[--color-accent]' : 'text-[--color-text-dim] hover:text-[--color-text]'
+          }`}
+          onClick={() => switchMode('url')}
+        >
+          <Link2 size={14} className="mr-1.5 inline" /> Import from URL
+        </button>
+      </div>
+
       <form onSubmit={submit} className="grid gap-4 sm:grid-cols-2">
-        <div className="sm:col-span-2">
-          <Field label="File" hint="PDF, DOCX or TXT up to 150 MB. Only import material you have the right to use.">
-            <input
-              type="file"
-              accept=".pdf,.docx,.txt"
-              className="input file:mr-3 file:rounded-md file:border-0 file:bg-[--color-accent]/15 file:px-3 file:py-1 file:text-[--color-accent]"
-              onChange={(e) => {
-                const f = e.target.files?.[0] ?? null
-                setFile(f)
-                if (f && !title) setTitle(f.name.replace(/\.[^.]+$/, ''))
-              }}
-            />
-          </Field>
-        </div>
-        <Field label="Title">
+        {mode === 'file' ? (
+          <div className="sm:col-span-2">
+            <Field
+              label="File"
+              hint="PDF, DOCX or TXT up to 150 MB. Scanned PDF pages are OCR'd automatically when local Tesseract is installed."
+            >
+              <input
+                type="file"
+                accept=".pdf,.docx,.txt"
+                className="input file:mr-3 file:rounded-md file:border-0 file:bg-[--color-accent]/15 file:px-3 file:py-1 file:text-[--color-accent]"
+                onChange={(e) => {
+                  const f = e.target.files?.[0] ?? null
+                  setFile(f)
+                  if (f && !title) setTitle(f.name.replace(/\.[^.]+$/, ''))
+                }}
+              />
+            </Field>
+          </div>
+        ) : (
+          <div className="sm:col-span-2">
+            <Field
+              label="Public file URL"
+              hint="Direct PDF/DOCX/TXT link or a Google Drive file link. Local and private addresses are blocked."
+            >
+              <Input
+                value={url}
+                onChange={(e) => setUrl(e.target.value)}
+                placeholder="https://example.edu/books/physics-9.pdf"
+                inputMode="url"
+              />
+            </Field>
+          </div>
+        )}
+
+        <Field label="Title" hint="Leave blank to use the file name.">
           <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="e.g. Physics 9 — PCTB" />
         </Field>
         <Field label="Subject">
@@ -117,14 +244,32 @@ function UploadPanel({ onDone, onCancel }: { onDone: (book: Book) => void; onCan
           </Select>
         </Field>
         <Field label="Attribution / source (optional)" hint="Preserved with the book and used in paper footers.">
-          <Input value={attribution} onChange={(e) => setAttribution(e.target.value)} placeholder="e.g. PCTB official textbook, 2023 edition" />
+          <Input
+            value={attribution}
+            onChange={(e) => setAttribution(e.target.value)}
+            placeholder="e.g. PCTB official textbook, 2025-26"
+          />
         </Field>
+
+        {ocr && !ocr.available && (
+          <div className="sm:col-span-2 rounded-lg border border-[--color-warning]/25 bg-[--color-warning]/10 px-3 py-2 text-xs text-[--color-warning]">
+            Local OCR is not installed. Scanned books will import with no text. Run{' '}
+            <code className="rounded bg-black/30 px-1 py-0.5">{ocr.installCommand}</code> to enable it.
+          </div>
+        )}
+        {ocr?.available && (
+          <p className="sm:col-span-2 text-xs text-[--color-text-faint]">
+            Local OCR ready{ocr.version ? ` — ${ocr.version}` : ''}. OCR text can contain recognition errors.
+          </p>
+        )}
+
         <div className="sm:col-span-2">
           <ErrorText>{error}</ErrorText>
         </div>
         <div className="sm:col-span-2 flex gap-2">
           <Button type="submit" loading={busy}>
-            <Upload size={15} /> Import & extract
+            {mode === 'file' ? <Upload size={15} /> : <Link2 size={15} />}
+            {mode === 'file' ? 'Import & extract' : 'Start import'}
           </Button>
           <Button type="button" variant="ghost" onClick={onCancel}>Cancel</Button>
         </div>
@@ -161,6 +306,13 @@ function BookDetail({ bookId, onBack }: { bookId: number; onBack: () => void }) 
   useEffect(() => {
     void load()
   }, [load])
+
+  // Poll while a URL import or OCR job is running.
+  useEffect(() => {
+    if (book?.status !== 'processing') return
+    const timer = window.setInterval(() => void load(), 2500)
+    return () => window.clearInterval(timer)
+  }, [book?.status, load])
 
   async function delChapter(id: number) {
     if (!window.confirm('Delete this chapter? Extracted text for its pages is removed too.')) return
@@ -213,10 +365,31 @@ function BookDetail({ bookId, onBack }: { bookId: number; onBack: () => void }) 
             <StatusBadge book={book} />
             {book.subject && <Badge>{book.subject}</Badge>}
             {book.classLevel && <Badge>{book.classLevel}</Badge>}
+            <ExtractionBadges book={book} />
             {book.sourceAttribution && <span className="text-xs">{book.sourceAttribution}</span>}
+            {book.sourceUrl && (
+              <a
+                href={book.sourceUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 text-xs text-[--color-accent] hover:underline"
+              >
+                source <ExternalLink size={11} />
+              </a>
+            )}
           </div>
-          {book.statusDetail && (
-            <ErrorText>{book.statusDetail}</ErrorText>
+          {book.status === 'error' && book.statusDetail && <ErrorText>{book.statusDetail}</ErrorText>}
+          {book.status === 'processing' && (
+            <p className="mt-2 flex items-center gap-2 text-sm text-[--color-accent]">
+              <Loader2 size={14} className="animate-spin" />
+              {book.statusDetail ?? 'Processing…'}
+            </p>
+          )}
+          {book.status === 'ready' && book.statusDetail && (
+            <p className="mt-2 flex items-start gap-2 rounded-lg border border-[--color-warning]/25 bg-[--color-warning]/10 px-3 py-2 text-xs text-[--color-warning]">
+              <AlertTriangle size={14} className="mt-0.5 shrink-0" />
+              <span>{book.statusDetail}</span>
+            </p>
           )}
         </div>
         <Button
@@ -236,21 +409,32 @@ function BookDetail({ bookId, onBack }: { bookId: number; onBack: () => void }) 
           <h2 className="flex items-center gap-2 font-display text-lg font-semibold">
             <BookOpen size={18} className="text-[--color-accent]" /> Chapters ({chapters.length})
           </h2>
-          <div className="flex gap-2">
-            <Input
-              className="w-52"
-              value={newChapter}
-              onChange={(e) => setNewChapter(e.target.value)}
-              placeholder="Add chapter…"
-              onKeyDown={(e) => e.key === 'Enter' && void addChapter()}
-            />
-            <Button variant="outline" onClick={() => void addChapter()}>
-              <Plus size={15} /> Add
-            </Button>
-          </div>
+          {book.status !== 'processing' && (
+            <div className="flex gap-2">
+              <Input
+                className="w-52"
+                value={newChapter}
+                onChange={(e) => setNewChapter(e.target.value)}
+                placeholder="Add chapter…"
+                onKeyDown={(e) => e.key === 'Enter' && void addChapter()}
+              />
+              <Button variant="outline" onClick={() => void addChapter()}>
+                <Plus size={15} /> Add
+              </Button>
+            </div>
+          )}
         </div>
 
-        {chapters.length === 0 && (
+        {chapters.length === 0 && book.status === 'processing' && (
+          <div className="flex items-center gap-3 rounded-xl border border-[--color-border] bg-black/20 px-4 py-5 text-sm text-[--color-text-dim]">
+            <Loader2 size={18} className="animate-spin text-[--color-accent]" />
+            <span>
+              Extracting text and detecting chapters… Scanned books can take several minutes.
+            </span>
+          </div>
+        )}
+
+        {chapters.length === 0 && book.status !== 'processing' && (
           <EmptyState
             icon={<FileText size={24} />}
             title="No chapters detected"
@@ -403,6 +587,13 @@ export function Textbooks() {
     void load()
   }, [load])
 
+  // Keep list progress fresh while any book is downloading or OCRing.
+  useEffect(() => {
+    if (!books?.some((b) => b.status === 'processing')) return
+    const timer = window.setInterval(() => void load(), 3000)
+    return () => window.clearInterval(timer)
+  }, [books, load])
+
   if (selectedId !== null) {
     return (
       <div className="animate-fade-in">
@@ -415,7 +606,7 @@ export function Textbooks() {
     <>
       <PageHeader
         title="Textbooks"
-        subtitle="Import books and organize them by chapter, topic and page"
+        subtitle="Import from a file or public URL, then organize by chapter, topic and page"
         actions={
           <Button onClick={() => setShowUpload((s) => !s)}>
             <Upload size={15} /> Import textbook
@@ -442,7 +633,7 @@ export function Textbooks() {
         <EmptyState
           icon={<LibraryBig size={28} />}
           title="No textbooks yet"
-          description="Import a PDF, DOCX or TXT book. TPG extracts the text, detects chapters where it can, and keeps page numbers for source citations."
+          description="Import a PDF, DOCX or TXT file, or paste a public/Google Drive link. TPG extracts text, OCRs scanned pages when needed, and keeps page numbers for source citations."
           action={<Button onClick={() => setShowUpload(true)}>Import your first book</Button>}
         />
       )}
@@ -465,6 +656,9 @@ export function Textbooks() {
                 <p className="mt-2 text-xs tabular-nums text-[--color-text-faint]">
                   {b.chapterCount ?? 0} chapters · {b.chunkCount ?? 0} text chunks
                 </p>
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  <ExtractionBadges book={b} />
+                </div>
               </button>
             </GlassPanel>
           ))}
