@@ -68,6 +68,24 @@ function insertChunks(
         continue
       }
 
+      // A TOC-derived chapter has an estimated page but no heading lines to
+      // split on. Attribute the whole page to the first chapter that starts
+      // here so its opener is not lost to the previous chapter.
+      const hasHeading = onThisPage.some((h) => {
+        const heading = (h.headingLines?.[0] ?? h.rawLine).trim()
+        return heading.length > 0 && p.text.split('\n').some((line) => line.trim() === heading)
+      })
+      if (!hasHeading) {
+        const text = p.text.trim()
+        if (text.length > 0) {
+          const firstChapter = chapterIds.get(chapterKey(onThisPage[0])) ?? currentChapter
+          insert.run(bookId, firstChapter, null, p.page, p.page, text)
+          count++
+          currentChapter = firstChapter
+        }
+        continue
+      }
+
       // One or more chapters start on this page: split the page text at the
       // heading line so each segment is attributed to the right chapter.
       const segments: { chapterId: number | null; text: string }[] = []

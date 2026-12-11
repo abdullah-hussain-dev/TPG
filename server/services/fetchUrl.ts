@@ -12,6 +12,8 @@ import { request as httpsRequest } from 'node:https'
 import { lookup as dnsLookup } from 'node:dns'
 import { isIP } from 'node:net'
 import { join } from 'node:path'
+import { Transform } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import type { BookKind } from './extract.ts'
 
 export const MAX_DOWNLOAD_BYTES = 150 * 1024 * 1024
@@ -144,23 +146,33 @@ export async function validateImportUrl(raw: string): Promise<ImportUrlInfo> {
   return { url, normalized: url.toString() }
 }
 
-/** DNS lookup that refuses private answers even if the URL check was bypassed. */
+/**
+ * DNS lookup that refuses private answers even if the URL check was bypassed.
+ * Node's HTTP agent may request `all: true` (Happy Eyeballs); in that mode the
+ * callback must receive the whole address list, not one address.
+ */
 const safeLookup = (
   hostname: string,
-  _options: unknown,
-  callback: (err: NodeJS.ErrnoException | null, address: string, family: number) => void,
+  options: { all?: boolean } | number,
+  callback: (
+    err: NodeJS.ErrnoException | null,
+    address: string | { address: string; family: number }[],
+    family?: number,
+  ) => void,
 ): void => {
+  const wantAll = typeof options === 'object' && options !== null && options.all === true
   dnsLookup(hostname, { all: true, verbatim: true }, (err, rows) => {
     if (err) {
-      callback(err, '', 0)
+      callback(err, wantAll ? [] : '', wantAll ? undefined : 0)
       return
     }
     if (rows.length === 0 || rows.some((row) => isPrivateIp(row.address))) {
       const blocked = new Error('Blocked a private or unresolved download address.')
-      callback(blocked, '', 0)
+      callback(blocked, wantAll ? [] : '', wantAll ? undefined : 0)
       return
     }
-    callback(null, rows[0].address, rows[0].family)
+    if (wantAll) callback(null, rows)
+    else callback(null, rows[0].address, rows[0].family)
   })
 }
 
@@ -285,23 +297,23 @@ export async function downloadBook(
   let bytes = 0
   let head = Buffer.alloc(0)
 
-  try {
-    for await (const chunk of response) {
+  // A size-checking pass-through keeps backpressure and error handling in
+  // pipeline() instead of attaching listeners per chunk.
+  const limiter = new Transform({
+    transform(chunk, _encoding, done) {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
       bytes += buf.length
-      if (bytes > MAX_DOWNLOAD_BYTES) throw new Error('File too large (max 150 MB).')
-      if (head.length < 1024) head = Buffer.concat([head, buf.subarray(0, 1024 - head.length)])
-      if (!out.write(buf)) {
-        await new Promise<void>((resolve, reject) => {
-          out.once('drain', resolve)
-          out.once('error', reject)
-        })
+      if (bytes > MAX_DOWNLOAD_BYTES) {
+        done(new Error('File too large (max 150 MB).'))
+        return
       }
-    }
-    await new Promise<void>((resolve, reject) => {
-      out.once('error', reject)
-      out.end(() => resolve())
-    })
+      if (head.length < 1024) head = Buffer.concat([head, buf.subarray(0, 1024 - head.length)])
+      done(null, buf)
+    },
+  })
+
+  try {
+    await pipeline(response, limiter, out)
   } catch (err) {
     out.destroy()
     response.destroy()

@@ -7,7 +7,16 @@ Local-first: your data lives in a SQLite database on your machine.
 
 - Node.js 26+ (uses built-in TypeScript stripping and `node:sqlite` — no native builds)
 - pnpm
-- `pdftotext` (poppler-utils) for PDF text extraction — optional, only needed for PDF imports
+- poppler-utils (`pdftotext`, `pdfinfo`, `pdftoppm`, `pdftohtml`) — optional, needed
+  for PDF imports. `pdftohtml` improves watermark cleanup but is not required.
+- Tesseract OCR — optional, only needed for scanned PDFs. Install it without
+  root into `tools/tesseract`:
+
+  ```bash
+  pnpm ocr:install
+  ```
+
+  The app also detects a system Tesseract if one is already installed.
 
 ## Commands
 
@@ -37,6 +46,48 @@ src/             React 19 + Vite + Tailwind v4 frontend
   lib/, stores/  API client, hash router, Zustand stores
 data/            SQLite DB, logs, backups, key file (gitignored — your data)
 ```
+
+## Textbook import
+
+Teachers can upload a PDF/DOCX/TXT file or paste a public `http(s)` URL. Uploaded
+files live in `data/uploads/`; URL imports are downloaded there in the background.
+
+- PDF text is taken from the embedded text layer first. Pages with no usable
+  text layer are rendered and OCR'd locally, one page at a time.
+- OCR is a fallback, not a source of truth. Imported books record how many pages
+  came from text and how many from OCR, and the UI shows a warning that OCR text
+  can contain recognition errors. Always check an OCR-derived passage against the
+  original book before using it in a paper.
+- Official PCTB watermarks ("Not for Sale", "Web version of PCTB textbook") are
+  removed when they can be identified from the PDF's own text/font metadata.
+- Chapter detection combines headings with the book's table of contents when one
+  is readable. Detected chapters stay editable; nothing is invented when a
+  heading cannot be found.
+- URL imports accept direct file links, including Google Drive file links. They
+  reject private/loopback addresses, non-standard ports, HTML pages, files over
+  150 MB, and links that redirect somewhere unsafe.
+- Background jobs report progress in the Textbooks page. A server restart marks
+  interrupted jobs as errors instead of leaving them stuck forever.
+
+### Official Class 9 science books
+
+The five PECTAA/PCTB 2025-26 English-medium science books can be imported in one
+batch. The script writes directly to the local database, so a long OCR run is not
+tied to a browser tab.
+
+```bash
+node scripts/import-syllabus.mjs --check          # verify PDF/OCR tools
+node scripts/import-syllabus.mjs --list           # show book keys
+node scripts/import-syllabus.mjs                  # import missing books
+node scripts/import-syllabus.mjs --only=chemistry # import one book
+node scripts/import-syllabus.mjs --force          # delete and re-import
+node scripts/import-syllabus.mjs --concurrency=3  # OCR workers (1–8)
+```
+
+Books are owned by the first teacher account, or pass `--owner=you@example.com`.
+The source URLs point at the official PCTB e-books page; attribution is stored on
+each book. Re-running the importer reuses an existing downloaded file after an
+extraction failure, so it does not download the same book again.
 
 ## AI providers
 
@@ -142,8 +193,10 @@ Students sign up from the login screen; their accounts then appear in the list.
 Stages 1–6 complete:
 
 - **Foundation** — auth, onboarding, dashboard, design system, backups.
-- **Educational content** — PDF/DOCX/TXT import, chapter detection, chunking,
-  question bank with review workflow.
+- **Educational content** — PDF/DOCX/TXT upload and URL import, per-page OCR for
+  scanned books, watermark cleanup, TOC-assisted chapter detection, chunking,
+  question bank with review workflow, and a batch importer for the official
+  PECTAA/PCTB Class 9 science books.
 - **AI integration** — provider abstraction, encrypted key vault, grounded
   generation, offline rule fallback, role-aware UI.
 - **Paper generation** — blueprints, approved-only selection with honest
